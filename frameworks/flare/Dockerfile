@@ -1,6 +1,6 @@
 ARG FLARE_REPO=https://github.com/ehsanmok/flare.git
-ARG FLARE_REF=v0.13.0
-ARG FLARE_COMMIT=8fe83c5ee12bbc15d672387055171bca4ed7c50f
+ARG FLARE_REF=v0.14.0
+ARG FLARE_COMMIT=d19ca6e27a5146a4bcb6a5f6ee9aef5685aabde9
 
 # rustls C-ABI shim for QUIC (HTTP/3).
 FROM rust:1-bookworm AS rustls
@@ -13,7 +13,7 @@ RUN cargo build --release --locked --manifest-path /flare/flare/tls/ffi/rustls_w
 
 # Mojo toolchain and dependencies from flare's pixi.lock; `pixi run` also
 # builds flare's OpenSSL / zlib / brotli / fs shims on activation.
-FROM ghcr.io/prefix-dev/pixi:0.82.1-noble AS build
+FROM ghcr.io/prefix-dev/pixi:0.83.0-noble AS build
 ARG FLARE_REPO
 ARG FLARE_REF
 ARG FLARE_COMMIT
