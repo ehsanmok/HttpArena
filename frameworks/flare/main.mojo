@@ -39,7 +39,7 @@ from flare.quic import QuicServerConfig
 from flare.runtime import SharedCache
 from flare.runtime._thread import ThreadHandle
 from flare.runtime.timer_fd import TimerFd
-from flare.tls import RustlsQuicConfig, TlsServerConfig
+from flare.tls import RustlsQuicConfig, TlsServerConfig, TLS_PROTOCOL_TLS13
 from flare.ws.client import WsMessage
 from flare.ws.server_reactor import WsReactorHandler, WsSession
 
@@ -938,6 +938,7 @@ def main() raises:
             cert_file=cert_file,
             key_file=key_file,
             alpn=alpn^,
+            min_protocol=TLS_PROTOCOL_TLS13,
             enable_session_tickets=True,
         )
         var srv_cfg = ServerConfig()
