@@ -1,6 +1,6 @@
 ARG FLARE_REPO=https://github.com/ehsanmok/flare.git
 ARG FLARE_REF=v0.14.0
-ARG FLARE_COMMIT=6b9b3e23811875840e47e3da982dbe82a3888600
+ARG FLARE_COMMIT=d2f34cf8d9bce7fb6f98ef3ee2f42e5ba5fd3c50
 
 # rustls C-ABI shim for QUIC (HTTP/3).
 FROM rust:1-bookworm AS rustls
