@@ -1,8 +1,8 @@
-# Stock nginx for gateway-64 (TLS + h2). gateway-h3 uses the Caddy edge in ../proxy-caddy.
+# Stock nginx 1.27 for gateway-64 (TLS + HTTP/2).
 FROM nginx:1.27-alpine
 
 COPY nginx.conf /etc/nginx/nginx.conf
 
 EXPOSE 8443/tcp
 
-CMD ["nginx", "-g", "daemon off;"]
+CMD ["sh", "-c", "W=$(nproc); exec nginx -g \"daemon off; worker_processes $W;\""]

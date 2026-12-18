@@ -9,7 +9,7 @@ services:
     build:
       context: ./proxy-nginx
     network_mode: host
-    cpuset: "${PROXY_CPUSET:-0-13,64-77}"
+    cpuset: "${PROXY_CPUSET:-0-15,64-79}"
     ulimits:
       memlock: -1
       nofile:
@@ -28,7 +28,7 @@ services:
       context: .
       dockerfile: Dockerfile
     network_mode: host
-    cpuset: "${SERVER_CPUSET:-14-31,78-95}"
+    cpuset: "${SERVER_CPUSET:-16-31,80-95}"
     ulimits:
       memlock: -1
       nofile:
@@ -42,6 +42,6 @@ services:
       - PORT=8080
       - DATASET=/data/dataset.json
       - DATABASE_URL=${DATABASE_URL}
-      - DATABASE_MAX_CONN=240
+      - DATABASE_MAX_CONN=256
     volumes:
       - ${DATA_DIR}/dataset.json:/data/dataset.json:ro

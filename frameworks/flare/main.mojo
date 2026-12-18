@@ -1,9 +1,20 @@
+from std.bit import byte_swap
 from std.ffi import c_int, external_call
-from std.memory import Layout, Pointer, alloc
+from std.memory import ArcPointer, Layout, Pointer, alloc
 from std.os import getenv
 from std.pathlib import Path
 
-from json import JsonWriter, ParserConfig, Value, deserialize_json, loads
+from json import (
+    JsonSlice,
+    JsonStr,
+    JsonWriteable,
+    JsonWriter,
+    ParserConfig,
+    Value,
+    deserialize_json,
+    loads,
+    serialize_json_into,
+)
 
 from flare.dns import resolve, resolve_v4
 from flare.grpc import GrpcCallContext, GrpcService, GrpcUnary, GrpcUnaryReply
@@ -18,9 +29,10 @@ from flare.http import (
     Router,
     ServerConfig,
     Template,
-    TemplateContext,
+    TemplateError,
+    TemplateFieldWriter,
+    TemplateRows,
     WsUpgrade,
-    ok,
     ok_json_of,
 )
 from flare.http.cancel import CancelReason
@@ -38,7 +50,6 @@ from flare.pg import (
 from flare.quic import QuicServerConfig
 from flare.runtime import SharedCache
 from flare.runtime._thread import ThreadHandle
-from flare.runtime.timer_fd import TimerFd
 from flare.tls import RustlsQuicConfig, TlsServerConfig, TLS_PROTOCOL_TLS13
 from flare.ws.client import WsMessage
 from flare.ws.server_reactor import WsReactorHandler, WsSession
@@ -63,13 +74,62 @@ def _nonneg_int(s: String) -> Optional[Int]:
     return v
 
 
+@always_inline
+def _parse_int_bytes(b: Span[UInt8, _]) -> Int:
+    var n = len(b)
+    if n == 0:
+        return 0
+    var i = 0
+    var neg = False
+    if b[0] == UInt8(45):  # '-'
+        neg = True
+        i = 1
+    elif b[0] == UInt8(43):  # '+'
+        i = 1
+    if i >= n:
+        return 0
+    var acc = 0
+    while i < n:
+        var c = b[i]
+        if c < UInt8(48) or c > UInt8(57):
+            return 0
+        acc = acc * 10 + Int(c - UInt8(48))
+        i += 1
+    return -acc if neg else acc
+
+
+@always_inline
+def _sum_ab_from_url(url: String) -> Int:
+    var b = url.as_bytes()
+    var n = len(b)
+    var q = -1
+    for i in range(n):
+        if b[i] == UInt8(63):  # '?'
+            q = i + 1
+            break
+    if q < 0 or q >= n:
+        return 0
+    var a_val = 0
+    var b_val = 0
+    var pos = q
+    while pos < n:
+        var amp = n
+        for j in range(pos, n):
+            if b[j] == UInt8(38):  # '&'
+                amp = j
+                break
+        if pos + 2 <= amp and b[pos + 1] == UInt8(61):  # '='
+            var key = b[pos]
+            if key == UInt8(97):  # 'a'
+                a_val = _parse_int_bytes(b[pos + 2 : amp])
+            elif key == UInt8(98):  # 'b'
+                b_val = _parse_int_bytes(b[pos + 2 : amp])
+        pos = amp + 1
+    return a_val + b_val
+
+
 def _text(body: String) -> Response:
-    var r = ok(body)
-    try:
-        r.headers.set("Content-Type", "text/plain")
-    except:
-        pass
-    return r^
+    return Response.ok_inline_bytes("text/plain", body.as_bytes())
 
 
 def _is_valid_utf8(data: Span[UInt8, _]) -> Bool:
@@ -158,54 +218,52 @@ def _write_transformed(v: Value, k: Int, mut w: JsonWriter) raises:
         w.write_byte(UInt8(ord("}")))
 
 
-def _delay_ms(s: String) -> Int:
+@always_inline
+def _parse_delay_ms_slice(b: Span[UInt8, _], start: Int, end: Int) -> Int:
     """Decimal milliseconds in ``0..60000``, else ``-1`` (a 400)."""
-    var b = s.as_bytes()
-    if len(b) < 1 or len(b) > 5:
+    var n = end - start
+    if n < 1 or n > 5:
         return -1
     var v = 0
-    for i in range(len(b)):
-        if b[i] < UInt8(ord("0")) or b[i] > UInt8(ord("9")):
+    for i in range(start, end):
+        var c = b[i]
+        if c < UInt8(48) or c > UInt8(57):
             return -1
-        v = v * 10 + Int(b[i] - UInt8(ord("0")))
+        v = v * 10 + Int(c - UInt8(48))
     if v > 60_000:
         return -1
     return v
 
 
 struct DelayPending(Pending):
-    """One ``/delay/{ms}`` request: park on a one-shot timer, then echo the
-    delay. The timer is an fd, so the worker keeps serving other requests."""
+    """Suspend the request for ``ms`` milliseconds on the worker timer wheel."""
 
-    var timer: TimerFd
     var ms: Int
-    var armed: Bool
+    var waited: Bool
 
-    def __init__(out self, ms: Int) raises:
-        self.timer = TimerFd()
+    def __init__(out self, ms: Int):
         self.ms = ms
-        self.armed = False
+        self.waited = False
 
     def poll(mut self, mut park: Park) raises -> Poll:
-        if not self.armed:
-            self.armed = True
-            self.timer.arm(self.ms)
-            return Poll.readable(self.timer.fd())
-        return Poll.ready(_text(String(self.ms)))
+        if not self.waited:
+            self.waited = True
+            return Poll.after_ms(self.ms)
+        return Poll.ready(Response.ok_inline_int(self.ms))
 
     def release(mut self, reason: Int):
-        self.timer.disarm()
+        pass
 
 
 def baseline(req: Request) raises -> Response:
-    var sum = _int(req.query_param("a")) + _int(req.query_param("b"))
+    var sum = _sum_ab_from_url(req.url)
     if len(req.body) > 0:
-        sum += _int(String(StringSpan(unsafe_from_utf8=Span(req.body))))
-    return _text(String(sum))
+        sum += _parse_int_bytes(Span[UInt8, _](req.body))
+    return Response.ok_inline_int(sum)
 
 
 def pipeline(req: Request) raises -> Response:
-    return _text("ok")
+    return Response.ok_inline_bytes("text/plain", "ok".as_bytes())
 
 
 def echo(req: Request) raises -> Response:
@@ -287,22 +345,65 @@ struct Item(Copyable):
 
 
 @fieldwise_init
-struct ItemOut(Copyable):
+struct ItemOutView[o1: ImmOrigin, o2: ImmOrigin, o3: ImmOrigin](Copyable):
     var id: Int
-    var name: String
-    var category: String
+    var name: JsonStr[Self.o1]
+    var category: JsonStr[Self.o2]
     var price: Int
     var quantity: Int
     var active: Bool
-    var tags: List[String]
+    var tags: JsonSlice[String, Self.o3]
     var rating: Rating
     var total: Int
 
 
-@fieldwise_init
-struct JsonBody(Movable):
-    var items: List[ItemOut]
+struct JsonBodyView[o: ImmOrigin](JsonWriteable):
+    var items: Span[Item, Self.o]
     var count: Int
+    var m: Int
+
+    @always_inline
+    def __init__(out self, items: Span[Item, Self.o], count: Int, m: Int):
+        self.items = items
+        self.count = count
+        self.m = m
+
+    @always_inline
+    def write_json(self, mut w: JsonWriter) raises:
+        w.write_comptime_bytes['{"items":[']()
+        var ptr = self.items.unsafe_ptr()
+        for i in range(self.count):
+            if i > 0:
+                w.write_byte(UInt8(0x2C))
+            ref it = ptr.unsafe_offset(i)[]
+            var view = ItemOutView(
+                it.id,
+                JsonStr(it.name.as_bytes()),
+                JsonStr(it.category.as_bytes()),
+                it.price,
+                it.quantity,
+                it.active,
+                JsonSlice(Span(it.tags)),
+                it.rating.copy(),
+                it.price * it.quantity * self.m,
+            )
+            serialize_json_into(w, view)
+        w.write_comptime_bytes['],"count":']()
+        w.write_int(Int64(self.count))
+        w.write_byte(UInt8(0x7D))
+
+
+@always_inline
+def _parse_pos_int_slice(b: Span[UInt8, _], start: Int, end: Int) -> Int:
+    if start >= end:
+        return 0
+    var acc = 0
+    for i in range(start, end):
+        var c = b[i]
+        if c < UInt8(48) or c > UInt8(57):
+            return 0
+        acc = acc * 10 + Int(c) - 48
+    return acc
 
 
 @fieldwise_init
@@ -310,34 +411,29 @@ struct Json(Copyable, Handler):
     var items: List[Item]
 
     def serve(self, req: Request) raises -> Response:
-        var q = req.url.find("?")
-        var end = q.value() if q else req.url.byte_length()
-        var jp = req.url.find("/json/")
-        if not jp:
-            return Response(status=400, reason="Bad Request")
-        var start = jp.value() + 6
-        var count = _int(String(req.url[byte=start:end]))
+        var b = req.url.as_bytes()
+        var n = len(b)
+        var end = n
+        for i in range(n):
+            if b[i] == UInt8(63):  # '?'
+                end = i
+                break
+        # "/json/<count>" or "/public/json/<count>"
+        var start = 6
+        if n > 13 and b[1] == UInt8(112):  # 'p' in "/public/json/"
+            start = 13
+        var count = _parse_pos_int_slice(b, start, end)
         if count < 1 or count > len(self.items):
             return Response(status=400, reason="Bad Request")
-        var mp = req.query_param("m")
-        var m = _int(mp) if mp.byte_length() > 0 else 1
-        var out = List[ItemOut](capacity=count)
-        for i in range(count):
-            ref it = self.items[i]
-            out.append(
-                ItemOut(
-                    it.id,
-                    it.name,
-                    it.category,
-                    it.price,
-                    it.quantity,
-                    it.active,
-                    it.tags.copy(),
-                    it.rating.copy(),
-                    it.price * it.quantity * m,
-                )
-            )
-        return ok_json_of(JsonBody(out^, count))
+        var m = 1
+        if end < n:
+            var mp = req.query_param("m")
+            if mp.byte_length() > 0:
+                m = _int(mp)
+        return ok_json_of(
+            JsonBodyView(Span(self.items), count, m),
+            capacity=count * 208 + 32,
+        )
 
 
 @fieldwise_init
@@ -374,68 +470,167 @@ comptime Q_UPDATE = 2
 comptime Q_USER = 3
 comptime Q_FORTUNES = 4
 
-comptime RUNTIME_FORTUNE = "Additional fortune added at request time."
-
-
-def _str_lt(a: String, b: String) -> Bool:
-    """Byte-ordinal ``a < b`` for fortune ordering."""
-    var x = a.as_bytes()
-    var y = b.as_bytes()
-    var n = min(len(x), len(y))
-    for i in range(n):
-        if x[i] != y[i]:
-            return x[i] < y[i]
-    return len(x) < len(y)
+comptime _EXTRA_FORTUNE = "Additional fortune added at request time."
 
 
 @fieldwise_init
-struct _Fortunes(Copyable):
-    var layout: Template
-    var row: Template
+struct _FortuneRec(Copyable, ImplicitlyCopyable):
+    var id: Int
+    var off: Int
+    var length: Int
+    var prefix: UInt64
 
 
-def _make_fortunes() raises -> Int:
-    var p = alloc(Layout[_Fortunes](length=1)).unsafe_leak()
-    p.unsafe_write(
-        _Fortunes(
-            Template.compile(
-                "<!DOCTYPE html><html><head><title>Fortunes</title></head>"
-                "<body><table><tr><th>id</th><th>message</th></tr>"
-                "{{ rows | safe }}</table></body></html>"
-            ),
-            Template.compile(
-                "<tr><td>{{ id }}</td><td>{{ message }}</td></tr>"
-            ),
+@always_inline
+def _prefix_u64(b: Span[UInt8, _]) -> UInt64:
+    var n = len(b)
+    var p = b.unsafe_ptr()
+    if n >= 8:
+        return byte_swap(
+            p.unsafe_bitcast[UInt64]().unsafe_load[alignment=1]()
         )
-    )
-    return Int(p)
-
-
-def _render_fortunes(
-    tpl: Int, ids: List[Int], msgs: List[String]
-) raises -> String:
-    var n = len(msgs)
-    var at = n
+    var acc = UInt64(0)
     for i in range(n):
-        if _str_lt(RUNTIME_FORTUNE, msgs[i]):
-            at = i
-            break
-    ref f = Pointer[_Fortunes, MutUntrackedOrigin](unsafe_from_address=tpl)[]
-    var ctx = TemplateContext()
-    var rows = String(capacity_bytes=32_768)
-    for i in range(n + 1):
-        if i == at:
-            ctx.set("id", "0")
-            ctx.set("message", RUNTIME_FORTUNE)
-        elif i < at:
-            ctx.set("id", String(ids[i]))
-            ctx.set("message", msgs[i])
+        acc |= UInt64(p[unsafe_offset=i]) << UInt64(56 - 8 * i)
+    return acc
+
+
+@always_inline
+def _rec_bytes(
+    buf: List[UInt8], rec: _FortuneRec
+) -> Span[UInt8, ImmAnyOrigin]:
+    if rec.off < 0:
+        var eb = _EXTRA_FORTUNE.as_bytes()
+        return Span[UInt8, ImmAnyOrigin](
+            unsafe_ptr=eb.unsafe_ptr().unsafe_origin_cast[ImmAnyOrigin](),
+            length=len(eb),
+        )
+    return Span[UInt8, ImmAnyOrigin](
+        unsafe_ptr=buf.unsafe_ptr()
+        .unsafe_offset(rec.off)
+        .unsafe_origin_cast[ImmAnyOrigin](),
+        length=rec.length,
+    )
+
+
+@always_inline
+def _bytes_lt_tail(a: Span[UInt8, _], b: Span[UInt8, _]) -> Bool:
+    var la = len(a)
+    var lb = len(b)
+    var m = la if la < lb else lb
+    var pa = a.unsafe_ptr()
+    var pb = b.unsafe_ptr()
+    var i = 8
+    while i + 8 <= m:
+        var wa = byte_swap(
+            pa.unsafe_offset(i)
+            .unsafe_bitcast[UInt64]()
+            .unsafe_load[alignment=1]()
+        )
+        var wb = byte_swap(
+            pb.unsafe_offset(i)
+            .unsafe_bitcast[UInt64]()
+            .unsafe_load[alignment=1]()
+        )
+        if wa != wb:
+            return wa < wb
+        i += 8
+    while i < m:
+        var ca = pa[unsafe_offset=i]
+        var cb = pb[unsafe_offset=i]
+        if ca != cb:
+            return ca < cb
+        i += 1
+    return la < lb
+
+
+@always_inline
+def _rec_lt(buf: List[UInt8], a: _FortuneRec, b: _FortuneRec) -> Bool:
+    if a.prefix != b.prefix:
+        return a.prefix < b.prefix
+    if a.length <= 8 and b.length <= 8:
+        return a.length < b.length
+    return _bytes_lt_tail(_rec_bytes(buf, a), _rec_bytes(buf, b))
+
+
+def _sort_fortune_recs(
+    buf: List[UInt8], mut recs: List[_FortuneRec], lo: Int, hi: Int
+):
+    if hi - lo <= 16:
+        for i in range(lo + 1, hi + 1):
+            var key = recs[i]
+            var j = i - 1
+            while j >= lo and _rec_lt(buf, key, recs[j]):
+                recs[j + 1] = recs[j]
+                j -= 1
+            recs[j + 1] = key
+        return
+    var mid = lo + ((hi - lo) >> 1)
+    var pivot = recs[mid]
+    var i = lo
+    var j = hi
+    while i <= j:
+        while _rec_lt(buf, recs[i], pivot):
+            i += 1
+        while _rec_lt(buf, pivot, recs[j]):
+            j -= 1
+        if i <= j:
+            var tmp = recs[i]
+            recs[i] = recs[j]
+            recs[j] = tmp
+            i += 1
+            j -= 1
+    if lo < j:
+        _sort_fortune_recs(buf, recs, lo, j)
+    if i < hi:
+        _sort_fortune_recs(buf, recs, i, hi)
+
+
+struct FortuneRows(TemplateRows):
+    var res: PgResult
+    var recs: List[_FortuneRec]
+
+    def __init__(out self, var res: PgResult) raises:
+        var n_db = res.rows()
+        var total = n_db + 1
+        var recs = List[_FortuneRec](capacity=total)
+        var base = Int(res._buf.unsafe_ptr())
+        for i in range(n_db):
+            var id = res.int(i, 0)
+            var msg = res.text(i, 1).as_bytes()
+            recs.append(
+                _FortuneRec(
+                    id, Int(msg.unsafe_ptr()) - base, len(msg), _prefix_u64(msg)
+                )
+            )
+        var eb = _EXTRA_FORTUNE.as_bytes()
+        recs.append(_FortuneRec(0, -1, len(eb), _prefix_u64(eb)))
+        if total > 1:
+            _sort_fortune_recs(res._buf, recs, 0, total - 1)
+        self.res = res^
+        self.recs = recs^
+
+    @always_inline
+    def row_count(self) -> Int:
+        return len(self.recs)
+
+    @always_inline
+    def write_field[
+        o: MutOrigin
+    ](
+        self,
+        row: Int,
+        field: String,
+        mut writer: TemplateFieldWriter[o],
+    ) raises TemplateError:
+        var rec = self.recs[row]
+        var fb = field.as_bytes()
+        if len(fb) == 2 and fb[0] == UInt8(ord("i")):
+            writer.write_int(rec.id)
+        elif len(fb) == 7 and fb[0] == UInt8(ord("m")):
+            writer.write_bytes(_rec_bytes(self.res._buf, rec))
         else:
-            ctx.set("id", String(ids[i - 1]))
-            ctx.set("message", msgs[i - 1])
-        rows += f.row.render(ctx)
-    ctx.set("rows", rows)
-    return f.layout.render(ctx)
+            raise TemplateError(_variant=13, detail=field.copy())
 
 
 def _int4(s: String) -> Optional[Int]:
@@ -490,6 +685,196 @@ struct User(Movable):
     var plan: String
 
 
+@always_inline
+def _hex_digit(c: UInt8) -> Int:
+    if c >= UInt8(48) and c <= UInt8(57):
+        return Int(c) - 48
+    if c >= UInt8(65) and c <= UInt8(70):
+        return Int(c) - 55
+    if c >= UInt8(97) and c <= UInt8(102):
+        return Int(c) - 87
+    return -1
+
+
+@always_inline
+def _skip_ws(b: Span[UInt8, _], mut i: Int, n: Int):
+    while i < n:
+        var c = b[i]
+        if (
+            c == UInt8(32)
+            or c == UInt8(9)
+            or c == UInt8(10)
+            or c == UInt8(13)
+        ):
+            i += 1
+        else:
+            break
+
+
+def _write_validated_json_string_array(
+    b: Span[UInt8, _], mut w: JsonWriter
+) raises:
+    """Validate RFC 8259 JSON string array without heap allocations and write
+    normalized compact JSON into ``w``. Fails closed on any non-string element,
+    invalid escape/surrogate, trailing comma, or trailing garbage."""
+    var n = len(b)
+    var i = 0
+    _skip_ws(b, i, n)
+    if i >= n or b[i] != UInt8(91):  # '['
+        raise Error("items.tags: expected '['")
+    i += 1
+    w.write_byte(UInt8(91))
+    _skip_ws(b, i, n)
+    if i < n and b[i] == UInt8(93):  # ']'
+        i += 1
+        w.write_byte(UInt8(93))
+        _skip_ws(b, i, n)
+        if i != n:
+            raise Error("items.tags: trailing data")
+        return
+    var first = True
+    while True:
+        _skip_ws(b, i, n)
+        if i >= n or b[i] != UInt8(34):  # '"'
+            raise Error("items.tags: expected string element")
+        if not first:
+            w.write_byte(UInt8(44))  # ','
+        first = False
+        var s_start = i
+        i += 1
+        var closed = False
+        while i < n:
+            var c = b[i]
+            if c == UInt8(34):  # '"'
+                i += 1
+                closed = True
+                break
+            if c < UInt8(32):
+                raise Error("items.tags: unescaped control character")
+            if c == UInt8(92):  # '\\'
+                i += 1
+                if i >= n:
+                    raise Error("items.tags: unterminated escape")
+                var esc = b[i]
+                if (
+                    esc == UInt8(34)
+                    or esc == UInt8(92)
+                    or esc == UInt8(47)
+                    or esc == UInt8(98)
+                    or esc == UInt8(102)
+                    or esc == UInt8(110)
+                    or esc == UInt8(114)
+                    or esc == UInt8(116)
+                ):
+                    i += 1
+                elif esc == UInt8(117):  # 'u'
+                    if i + 4 >= n:
+                        raise Error("items.tags: truncated \\u escape")
+                    var h0 = _hex_digit(b[i + 1])
+                    var h1 = _hex_digit(b[i + 2])
+                    var h2 = _hex_digit(b[i + 3])
+                    var h3 = _hex_digit(b[i + 4])
+                    if h0 < 0 or h1 < 0 or h2 < 0 or h3 < 0:
+                        raise Error("items.tags: invalid \\u hex")
+                    var cp = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+                    i += 5
+                    if cp >= 0xDC00 and cp <= 0xDFFF:
+                        raise Error("items.tags: lone low surrogate")
+                    if cp >= 0xD800 and cp <= 0xDBFF:
+                        if (
+                            i + 5 >= n
+                            or b[i] != UInt8(92)
+                            or b[i + 1] != UInt8(117)
+                        ):
+                            raise Error("items.tags: unpaired high surrogate")
+                        var l0 = _hex_digit(b[i + 2])
+                        var l1 = _hex_digit(b[i + 3])
+                        var l2 = _hex_digit(b[i + 4])
+                        var l3 = _hex_digit(b[i + 5])
+                        if l0 < 0 or l1 < 0 or l2 < 0 or l3 < 0:
+                            raise Error("items.tags: invalid low surrogate hex")
+                        var lcp = (l0 << 12) | (l1 << 8) | (l2 << 4) | l3
+                        if lcp < 0xDC00 or lcp > 0xDFFF:
+                            raise Error("items.tags: invalid low surrogate")
+                        i += 6
+                else:
+                    raise Error("items.tags: invalid escape")
+            else:
+                i += 1
+        if not closed:
+            raise Error("items.tags: unterminated string")
+        w.write_bytes(b[s_start:i])
+        _skip_ws(b, i, n)
+        if i >= n:
+            raise Error("items.tags: unterminated array")
+        if b[i] == UInt8(44):  # ','
+            i += 1
+            continue
+        if b[i] == UInt8(93):  # ']'
+            i += 1
+            w.write_byte(UInt8(93))
+            _skip_ws(b, i, n)
+            if i != n:
+                raise Error("items.tags: trailing data")
+            return
+        raise Error("items.tags: expected ',' or ']'")
+
+
+def _write_pg_item(res: PgResult, r: Int, mut w: JsonWriter) raises:
+    """Serialize one validated ``items`` row directly into ``w`` with zero
+    intermediate String/List allocations. Preserves all NULL, integer, boolean,
+    UTF-8, and JSON string-array validation (raises on any invalid cell)."""
+    var id = res.int(r, 0)
+    var name = res.text(r, 1).as_bytes()
+    var category = res.text(r, 2).as_bytes()
+    var price = res.int(r, 3)
+    var quantity = res.int(r, 4)
+    var act_b = res.text(r, 5).as_bytes()
+    if len(act_b) != 1 or (
+        act_b[0] != UInt8(116) and act_b[0] != UInt8(102)
+    ):
+        raise Error("items.active: not a boolean")
+    var active = act_b[0] == UInt8(116)
+    var tags_b = res.text(r, 6).as_bytes()
+    var score = res.int(r, 7)
+    var count = res.int(r, 8)
+    w.write_comptime_bytes['{"id":']()
+    w.write_int(Int64(id))
+    w.write_comptime_bytes[',"name":']()
+    w.write_string_span(name)
+    w.write_comptime_bytes[',"category":']()
+    w.write_string_span(category)
+    w.write_comptime_bytes[',"price":']()
+    w.write_int(Int64(price))
+    w.write_comptime_bytes[',"quantity":']()
+    w.write_int(Int64(quantity))
+    w.write_comptime_bytes[',"active":']()
+    w.write_bool(active)
+    w.write_comptime_bytes[',"tags":']()
+    _write_validated_json_string_array(tags_b, w)
+    w.write_comptime_bytes[',"rating":{"score":']()
+    w.write_int(Int64(score))
+    w.write_comptime_bytes[',"count":']()
+    w.write_int(Int64(count))
+    w.write_comptime_bytes['}}']()
+
+
+def _pg_range_response(res: PgResult) raises -> Response:
+    var n = res.rows()
+    var w = JsonWriter(capacity=n * 192 + 64)
+    w.write_comptime_bytes['{"items":[']()
+    for r in range(n):
+        if r > 0:
+            w.write_byte(UInt8(44))
+        _write_pg_item(res, r, w)
+    w.write_comptime_bytes['],"count":']()
+    w.write_int(Int64(n))
+    w.write_byte(UInt8(125))
+    var resp = Response(status=200, body=w^.finish())
+    resp.headers.set("Content-Type", "application/json")
+    return resp^
+
+
 def _row_item(res: PgResult, r: Int) raises -> Item:
     var active = String(res.text(r, 5))
     if active != "t" and active != "f":
@@ -511,7 +896,7 @@ struct DbCall(Pending):
     var kind: Int
     var cache: SharedCache
     var key: String
-    var tpl: Int
+    var tpl: Optional[ArcPointer[Template]]
 
     def __init__(
         out self,
@@ -519,13 +904,13 @@ struct DbCall(Pending):
         kind: Int,
         cache: SharedCache,
         key: String,
-        tpl: Int = 0,
+        var tpl: Optional[ArcPointer[Template]] = None,
     ):
         self.call = call^
         self.kind = kind
         self.cache = cache.copy()
         self.key = key
-        self.tpl = tpl
+        self.tpl = tpl^
 
     def poll(mut self, mut park: Park) raises -> Poll:
         var done = False
@@ -547,21 +932,15 @@ struct DbCall(Pending):
         if not done:
             return self.call.wait()
         var res = self.call.take_result()
-        if self.kind == Q_FORTUNES:
-            var ids = List[Int](capacity=res.rows())
-            var msgs = List[String](capacity=res.rows())
-            for r in range(res.rows()):
-                ids.append(res.int(r, 0))
-                msgs.append(String(res.text(r, 1)))
-            var resp = ok(_render_fortunes(self.tpl, ids, msgs))
-            resp.headers.set("Content-Type", "text/html; charset=UTF-8")
-            return Poll.ready(resp^)
         if self.kind == Q_RANGE:
-            var items = List[Item](capacity=res.rows())
-            for r in range(res.rows()):
-                items.append(_row_item(res, r))
-            var n = len(items)
-            return Poll.ready(ok_json_of(DbItems(items^, n)))
+            return Poll.ready(_pg_range_response(res))
+        if self.kind == Q_FORTUNES:
+            var rows = FortuneRows(res^)
+            var body = List[UInt8](capacity=32_768)
+            self.tpl.value()[].render_rows_into("fortunes", rows, body)
+            var r = Response(status=200, body=body^)
+            r.headers.set("Content-Type", "text/html; charset=utf-8")
+            return Poll.ready(r^)
         if self.kind == Q_UPDATE:
             if res.rows_affected() == 0:
                 return Poll.ready(_status(404, "Not Found"))
@@ -618,9 +997,7 @@ def _db(var pool: PgPool) raises -> Db:
     var user = pool.prepare(
         "SELECT id, name, email, plan FROM users WHERE id = $1"
     )
-    var fortunes = pool.prepare(
-        'SELECT id, message FROM fortune ORDER BY message COLLATE "C"'
-    )
+    var fortunes = pool.prepare("SELECT id, message FROM fortune")
     return Db(pool^, rng, item, upd, user, fortunes)
 
 
@@ -681,6 +1058,11 @@ def pg_config(url: String, per_worker: Int) raises -> PgConfig:
         var name = String(host[byte=:pc])
         host = name^
     var ip = _resolve(host)
+    var pipe_depth = _int(getenv("PG_PIPELINE_DEPTH", "48"))
+    if pipe_depth < 1:
+        pipe_depth = 1
+    elif pipe_depth > 64:
+        pipe_depth = 64
     return PgConfig(
         addr=SocketAddr(ip, UInt16(port)),
         user=user,
@@ -688,6 +1070,8 @@ def pg_config(url: String, per_worker: Int) raises -> PgConfig:
         database=String(tail[byte = slash + 1 :]),
         max_connections=per_worker,
         allow_trust=ip.is_loopback(),
+        pipeline_depth=pipe_depth,
+        max_waiters=16384,
     )
 
 
@@ -698,9 +1082,14 @@ struct App(Copyable, Handler):
     var grpc: GrpcService[GetSum]
     var db: Optional[Db]
     var cache: SharedCache
-    var fortunes_tpl: Int
+    var fortunes_tpl: ArcPointer[Template]
 
-    def __init__(out self, var items: List[Item], var db: Optional[Db]) raises:
+    def __init__(
+        out self,
+        var items: List[Item],
+        var db: Optional[Db],
+        var fortunes_tpl: Template,
+    ) raises:
         self.router = Router()
         self.router.get("/baseline11", baseline)
         self.router.post("/baseline11", baseline)
@@ -708,75 +1097,101 @@ struct App(Copyable, Handler):
         self.router.get("/public/baseline", baseline)
         self.router.get("/pipeline", pipeline)
         self.router.post("/echo", echo)
-        self.json = Compress(Json(items^), brotli_quality=1, gzip_level=1)
+        self.json = Compress(
+            Json(items^), enable_brotli=False, gzip_level=1
+        )
         self.files = FileServer.new("/data", precompressed=True)
         self.grpc = GrpcService(GetSum(0))
         self.db = db^
         self.cache = SharedCache(max_entries=32_768, max_bytes=32 << 20)
-        self.fortunes_tpl = _make_fortunes()
+        self.fortunes_tpl = ArcPointer(fortunes_tpl^)
 
     def serve(self, req: Request) raises -> Response:
-        var q = req.url.find("?")
-        var path = String(req.url[byte = : q.value()]) if q else req.url
-        if path == "/json":
-            return dynamic_json(req)
-        if req.url.startswith("/json/") or req.url.startswith("/public/json/"):
-            return self.json.serve(req)
-        if req.url.startswith("/static/"):
-            return self.files.serve(req)
-        if req.url.startswith("/benchmark.BenchmarkService/"):
-            return self.grpc.serve(req)
-        if req.url.startswith("/delay/"):
-            return self.serve_delay(req)
-        if path == "/spec":
-            return spec_route(req)
-        if path == "/spec/headers":
-            return spec_headers_route(req)
-        if (
-            req.url.startswith("/async-db")
-            or req.url.startswith("/api/")
-            or req.url.startswith("/fortunes")
-        ):
-            return self.serve_db(req)
+        var u = req.url.as_bytes()
+        var n = len(u)
+        if n >= 2:
+            var c1 = u[1]
+            if c1 == UInt8(ord("j")):
+                if req.url.startswith("/json/"):
+                    return self.json.serve(req)
+                if n == 5 and req.url == "/json":
+                    return dynamic_json(req)
+                if n > 5 and u[5] == UInt8(63) and req.url.startswith("/json?"):
+                    return dynamic_json(req)
+            elif c1 == UInt8(ord("p")):
+                if req.url.startswith("/public/json/"):
+                    return self.json.serve(req)
+            elif c1 == UInt8(ord("s")):
+                if req.url.startswith("/static/"):
+                    return self.files.serve(req)
+                if req.url.startswith("/spec"):
+                    if n == 5 or u[5] == UInt8(63):
+                        return spec_route(req)
+                    if req.url.startswith("/spec/headers") and (
+                        n == 13 or u[13] == UInt8(63)
+                    ):
+                        return spec_headers_route(req)
+            elif c1 == UInt8(ord("b")):
+                if req.url.startswith("/benchmark.BenchmarkService/"):
+                    return self.grpc.serve(req)
+            elif c1 == UInt8(ord("d")):
+                if req.url.startswith("/delay/"):
+                    return self.serve_delay(req)
+            elif c1 == UInt8(ord("f")):
+                if req.url.startswith("/fortunes") and (
+                    n == 9 or u[9] == UInt8(63)
+                ):
+                    return self.serve_fortunes(req)
+            elif c1 == UInt8(ord("a")):
+                if req.url.startswith("/async-db") or req.url.startswith(
+                    "/api/"
+                ):
+                    return self.serve_db(req)
         return self.router.serve(req)
 
     def serve_delay(self, req: Request) raises -> Response:
         if req.method != "GET":
             return _status(405, "Method Not Allowed")
-        var q = req.url.find("?")
-        var path = String(req.url[byte = : q.value()]) if q else req.url
-        var ms = _delay_ms(String(path[byte=7:]))
+        var b = req.url.as_bytes()
+        var n = len(b)
+        var end = n
+        for i in range(7, n):
+            if b[i] == UInt8(63):  # '?'
+                end = i
+                break
+        var ms = _parse_delay_ms_slice(b, 7, end)
         if ms < 0:
             return _status(400, "Bad Request")
+        if ms == 0:
+            return Response.ok_inline_int(0)
         return defer(DelayPending(ms))
 
-    def _defer(
-        self,
-        stmt: PgStatement,
-        var p: PgParams,
-        kind: Int,
-        key: String,
-        tpl: Int = 0,
-    ) raises -> Response:
+    def serve_fortunes(self, req: Request) raises -> Response:
+        if req.method != "GET":
+            return _status(405, "Method Not Allowed")
+        if not self.db:
+            return _status(503, "Service Unavailable")
         return defer(
             DbCall(
-                self.db.value().pool.call(stmt, p^), kind, self.cache, key, tpl
+                self.db.value().pool.call(self.db.value().fortunes, PgParams()),
+                Q_FORTUNES,
+                self.cache,
+                "",
+                Optional[ArcPointer[Template]](self.fortunes_tpl.copy()),
             )
+        )
+
+    def _defer(
+        self, stmt: PgStatement, var p: PgParams, kind: Int, key: String
+    ) raises -> Response:
+        return defer(
+            DbCall(self.db.value().pool.call(stmt, p^), kind, self.cache, key)
         )
 
     def serve_db(self, req: Request) raises -> Response:
         var q = req.url.find("?")
         var path = String(req.url[byte = : q.value()]) if q else req.url
         var p = PgParams()
-        if path == "/fortunes":
-            if req.method != "GET":
-                return _status(405, "Method Not Allowed")
-            if not self.db:
-                return _status(503, "Service Unavailable")
-            var fp = PgParams()
-            return self._defer(
-                self.db.value().fortunes, fp^, Q_FORTUNES, "", self.fortunes_tpl
-            )
         if path == "/async-db":
             if req.method != "GET":
                 return _status(405, "Method Not Allowed")
@@ -866,9 +1281,9 @@ struct WsEcho(Copyable, WsReactorHandler):
 
     def on_message(mut self, mut ws: WsSession, var msg: WsMessage) raises:
         if msg.is_text:
-            ws.send_text(msg.as_text())
+            ws.send_text_bytes(msg.as_bytes())
         else:
-            ws.send_binary(msg.as_binary())
+            ws.send_binary_bytes(msg.as_bytes())
 
     def on_close(mut self, mut ws: WsSession, code: Int):
         pass
@@ -919,10 +1334,20 @@ def main() raises:
         var total = _int(getenv("DATABASE_MAX_CONN", "256"))
         if total < workers:
             raise Error("DATABASE_MAX_CONN must be at least WORKERS")
-        db = Optional[Db](
-            _db(PgPool(pg_config(url, min(total // workers, 1024))))
-        )
-    var app = App(items^, db^)
+        var usable = max(total - 3, workers)
+        var max_per_w = max(usable // workers, 1)
+        var per_w = max(min(usable, 64) // workers, 1)
+        var per_w_env = getenv("PG_CONNS_PER_WORKER", "")
+        if per_w_env.byte_length() > 0:
+            per_w = max(min(max_per_w, _int(per_w_env)), 1)
+        db = Optional[Db](_db(PgPool(pg_config(url, per_w))))
+    var tpl_path = getenv("FORTUNES_TEMPLATE", "/app/fortunes.html")
+    var tpl_src = Path(tpl_path).read_text()
+    var tpl_fields = List[String]()
+    tpl_fields.append("id")
+    tpl_fields.append("message")
+    var fortunes_tpl = Template.compile(tpl_src, tpl_fields)
+    var app = App(items^, db^, fortunes_tpl^)
     var mode = getenv("MODE", "plain")
     var port = UInt16(_int(getenv("PORT", "8080")))
     var addr = SocketAddr(IpAddr.parse("0.0.0.0"), port)
@@ -943,15 +1368,19 @@ def main() raises:
         )
         var srv_cfg = ServerConfig()
         srv_cfg.max_body_size = 2 * 1024 * 1024
+        srv_cfg.idle_timeout_ms = 320_000
+        srv_cfg.max_keepalive_requests = 1_000_000
+        srv_cfg.use_uring_unified = True
         var srv = HttpServer.bind_tls(addr, tls_cfg^, srv_cfg^)
-        if getenv("RELOAD_CERTS", "0") == "1":
+        var reload_certs = getenv("RELOAD_CERTS", "0") == "1"
+        if reload_certs:
             var wctx = alloc(Layout[_CertWatchCtx](length=1)).unsafe_leak()
             wctx.unsafe_write(_CertWatchCtx(Int(Pointer(to=srv)), cert_file))
             var watcher = ThreadHandle.spawn[_cert_watch_entry](
                 wctx.unsafe_bitcast[UInt8]()
             )
             watcher.detach()
-        srv.serve(app^, num_workers=workers, pin_cores=False)
+        srv.serve(app^, num_workers=workers, pin_cores=not reload_certs)
     elif mode == "h3":
         var tls = RustlsQuicConfig()
         tls.cert_chain_pem = Path(cert_dir + "/server.crt").read_text()
@@ -970,8 +1399,9 @@ def main() raises:
     else:
         var cfg = ServerConfig()
         cfg.max_body_size = 2 * 1024 * 1024
-        cfg.idle_timeout_ms = 75_000
+        cfg.idle_timeout_ms = 320_000
         cfg.max_keepalive_requests = 1_000_000
+        cfg.use_uring_unified = True
         cfg.ws = WsUpgrade.on_reactor(WsEcho())
         var srv = HttpServer.bind(addr, cfg^)
-        srv.serve(app^, num_workers=workers, pin_cores=False)
+        srv.serve(app^, num_workers=workers, pin_cores=True)

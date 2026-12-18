@@ -3,7 +3,7 @@
 # plain :8080 using flare SharedCache + flare.pg).
 #
 # Default cpusets match HttpArena's 64-vCPU host (0-31,64-95); override with
-# EDGE_CPUSET / CACHE_CPUSET / AUTHSVC_CPUSET / SERVER_CPUSET on other hosts.
+# EDGE_CPUSET / CACHE_CPUSET / AUTH_CPUSET / SERVER_CPUSET on other hosts.
 services:
   edge:
     build:
@@ -29,7 +29,7 @@ services:
   cache:
     image: redis:7-alpine
     network_mode: host
-    cpuset: "${CACHE_CPUSET:-18-19,82-83}"
+    cpuset: "${CACHE_CPUSET:-18,82}"
     ulimits:
       memlock: -1
       nofile:
@@ -51,7 +51,7 @@ services:
   authsvc:
     build: ../_shared/authsvc
     network_mode: host
-    cpuset: "${AUTHSVC_CPUSET:-20-25,84-89}"
+    cpuset: "${AUTH_CPUSET:-19-23,83-87}"
     ulimits:
       memlock: -1
       nofile:
@@ -74,7 +74,7 @@ services:
       context: .
       dockerfile: Dockerfile
     network_mode: host
-    cpuset: "${SERVER_CPUSET:-26-31,90-95}"
+    cpuset: "${SERVER_CPUSET:-24-31,88-95}"
     ulimits:
       memlock: -1
       nofile:
@@ -88,7 +88,7 @@ services:
       - PORT=8080
       - DATASET=/data/dataset.json
       - DATABASE_URL=${DATABASE_URL}
-      - DATABASE_MAX_CONN=240
+      - DATABASE_MAX_CONN=256
     volumes:
       - ${DATA_DIR}/dataset.json:/data/dataset.json:ro
     depends_on:

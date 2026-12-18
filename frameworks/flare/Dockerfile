@@ -1,6 +1,6 @@
 ARG FLARE_REPO=https://github.com/ehsanmok/flare.git
 ARG FLARE_REF=v0.14.0
-ARG FLARE_COMMIT=d19ca6e27a5146a4bcb6a5f6ee9aef5685aabde9
+ARG FLARE_COMMIT=6b9b3e23811875840e47e3da982dbe82a3888600
 
 # rustls C-ABI shim for QUIC (HTTP/3).
 FROM rust:1-bookworm AS rustls
@@ -42,5 +42,6 @@ WORKDIR /app
 COPY --from=build /out/bin/server /app/bin/server
 COPY --from=build /out/lib/ /app/lib/
 COPY start.sh /app/start.sh
+COPY fortunes.html /app/fortunes.html
 ENV LD_LIBRARY_PATH=/app/lib FLARE_LIB_DIR=/app/lib CONDA_PREFIX=/app
 CMD ["/app/start.sh"]
