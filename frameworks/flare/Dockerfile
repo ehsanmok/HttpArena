@@ -1,6 +1,6 @@
 ARG FLARE_REPO=https://github.com/ehsanmok/flare.git
-ARG FLARE_REF=v0.13.0
-ARG FLARE_COMMIT=8fe83c5ee12bbc15d672387055171bca4ed7c50f
+ARG FLARE_REF=v0.14.1
+ARG FLARE_COMMIT=e1be9c3ad8fdc83ea4b15ad431900964adf3619b
 
 # rustls C-ABI shim for QUIC (HTTP/3).
 FROM rust:1-bookworm AS rustls
@@ -13,7 +13,7 @@ RUN cargo build --release --locked --manifest-path /flare/flare/tls/ffi/rustls_w
 
 # Mojo toolchain and dependencies from flare's pixi.lock; `pixi run` also
 # builds flare's OpenSSL / zlib / brotli / fs shims on activation.
-FROM ghcr.io/prefix-dev/pixi:0.82.1-noble AS build
+FROM ghcr.io/prefix-dev/pixi:0.83.0-noble AS build
 ARG FLARE_REPO
 ARG FLARE_REF
 ARG FLARE_COMMIT
@@ -27,12 +27,12 @@ COPY main.mojo /src/main.mojo
 RUN mkdir -p /out/bin /out/lib && \
     pixi run mojo build -D ASSERT=none -I . /src/main.mojo -o /out/bin/server
 COPY --from=rustls /flare/flare/tls/ffi/rustls_wrapper/target/release/libflare_rustls_quic.so /out/lib/
-# Stage the shims, simdjson's wrapper, and every library they and the
-# server resolve from the pixi environment.
+# Stage the shims and every library they and the server resolve from the
+# pixi environment (pure-Mojo json v0.5.0 needs no simdjson FFI wrapper).
 RUN pixi run sh -c ' \
     cp -L "$CONDA_PREFIX"/lib/libflare_tls.so "$CONDA_PREFIX"/lib/libflare_zlib.so \
           "$CONDA_PREFIX"/lib/libflare_brotli.so "$CONDA_PREFIX"/lib/libflare_fs.so \
-          "$CONDA_PREFIX"/lib/libsimdjson_wrapper.so /out/lib/ && \
+          /out/lib/ && \
     LD_LIBRARY_PATH="$CONDA_PREFIX/lib" ldd /out/bin/server /out/lib/*.so \
       | awk -v p="$CONDA_PREFIX/lib/" "index(\$3, p) == 1 {print \$3}" | sort -u \
       | xargs -I{} cp -L {} /out/lib/'
@@ -42,5 +42,6 @@ WORKDIR /app
 COPY --from=build /out/bin/server /app/bin/server
 COPY --from=build /out/lib/ /app/lib/
 COPY start.sh /app/start.sh
+COPY fortunes.html /app/fortunes.html
 ENV LD_LIBRARY_PATH=/app/lib FLARE_LIB_DIR=/app/lib CONDA_PREFIX=/app
 CMD ["/app/start.sh"]
