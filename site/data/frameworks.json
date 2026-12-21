@@ -932,7 +932,7 @@
   },
   "flare": {
     "dir": "flare",
-    "description": "Mojo networking library: HTTP/1.1, HTTP/2, HTTP/3, WebSocket and gRPC on a thread-per-core reactor, with sans-I/O protocol codecs mirrored by Lean 4 models.",
+    "description": "Mojo networking library: HTTP/1.1, HTTP/2, HTTP/3, WebSocket, gRPC, async PostgreSQL and Redis on a thread-per-core reactor, with sans-I/O protocol codecs proved in Lean 4.",
     "repo": "https://github.com/ehsanmok/flare",
     "type": "emerging",
     "engine": "flare",
